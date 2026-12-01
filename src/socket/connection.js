@@ -5,6 +5,7 @@
 
 import makeWASocket, {
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   DisconnectReason,
   makeCacheableSignalKeyStore,
   proto,
@@ -128,6 +129,8 @@ function recordRecentMessage(message) {
 
 const BASE_BACKOFF_MS = 2000;
 const MAX_BACKOFF_MS = 60_000;
+const VERSION_CACHE_TTL_MS = 30 * 60 * 1000;
+let cachedVersionFetchedAt = 0;
 
 function backoffDelay(attempt) {
   const exp = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** attempt);
@@ -135,14 +138,60 @@ function backoffDelay(attempt) {
   return exp + jitter;
 }
 
-async function getVersion() {
-  if (cachedVersion) return cachedVersion;
-  try {
-    const { version } = await fetchLatestBaileysVersion();
-    cachedVersion = version;
-  } catch {
-    cachedVersion = undefined;
+function compareWaVersions(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b)) return 0;
+  for (let i = 0; i < 3; i++) {
+    const diff = (Number(a[i]) || 0) - (Number(b[i]) || 0);
+    if (diff !== 0) return diff;
   }
+  return 0;
+}
+
+async function getVersion(forceRefresh = false) {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedVersion &&
+    now - cachedVersionFetchedAt < VERSION_CACHE_TTL_MS
+  ) {
+    return cachedVersion;
+  }
+
+  let waVersion = null;
+  let waIsLatest = false;
+  try {
+    const res = await fetchLatestWaWebVersion({});
+    if (Array.isArray(res?.version) && res.version.length === 3) {
+      waVersion = res.version;
+      waIsLatest = Boolean(res.isLatest);
+    }
+  } catch {
+    /* fallback below */
+  }
+
+  if (waVersion && waIsLatest) {
+    cachedVersion = waVersion;
+    cachedVersionFetchedAt = now;
+    return cachedVersion;
+  }
+
+  let baileysVersion = null;
+  try {
+    const res = await fetchLatestBaileysVersion();
+    if (Array.isArray(res?.version) && res.version.length === 3) {
+      baileysVersion = res.version;
+    }
+  } catch {
+    /* fallback below */
+  }
+
+  if (waVersion && baileysVersion) {
+    cachedVersion =
+      compareWaVersions(waVersion, baileysVersion) >= 0 ? waVersion : baileysVersion;
+  } else {
+    cachedVersion = waVersion || baileysVersion || undefined;
+  }
+  cachedVersionFetchedAt = cachedVersion ? now : 0;
   return cachedVersion;
 }
 
@@ -352,10 +401,18 @@ async function connect() {
         }
 
         if (shouldReconnect) {
+          if (statusCode === 405) {
+            cachedVersion = null;
+            cachedVersionFetchedAt = 0;
+          }
           const delay = backoffDelay(reconnectAttempt);
           reconnectAttempt += 1;
+          const hint =
+            statusCode === 405
+              ? " (WA Web version mismatch — refreshing version)"
+              : "";
           console.log(
-            `❌ Connection closed (code ${statusCode ?? "?"}). Reconnecting in ${Math.round(delay / 1000)}s...`
+            `❌ Connection closed (code ${statusCode ?? "?"})${hint}. Reconnecting in ${Math.round(delay / 1000)}s...`
           );
           isConnecting = false;
           if (reconnectTimer) clearTimeout(reconnectTimer);

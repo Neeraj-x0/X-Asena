@@ -87,14 +87,17 @@ export async function checkAuthCreds() {
     await useMultiDbAuthState();
   }
   await initPromise;
-  const has =
+  const creds = activeBackend?.state?.creds;
+  const hasRow =
     typeof activeBackend.hasCreds === "function"
       ? await activeBackend.hasCreds()
       : false;
+  const isRegistered = Boolean(creds?.me || creds?.registered);
 
   return {
-    valid: !!has,
-    hasCreds: !!has,
+    valid: hasRow && isRegistered,
+    hasCreds: hasRow && isRegistered,
+    hasCredsRow: hasRow,
   };
 }
 
